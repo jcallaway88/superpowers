@@ -113,3 +113,73 @@ Before proposing changes to skill design, workflow philosophy, or architecture, 
 - One problem per PR
 - Test on at least one harness and report results in the environment table
 - Describe the problem you solved, not just what you changed
+
+## Architecture
+
+Superpowers is a skills library plugin, not an application. There's no build step and no runtime service (aside from the optional brainstorm-server); the "product" is Markdown skill files plus a thin per-harness delivery mechanism.
+
+**Three components make skills work across every supported harness:**
+
+1. **Skills (harness-agnostic source of truth)** — everything under `skills/`. Each skill lives in `skills/<name>/SKILL.md` (frontmatter `name` + `description`, used for triggering) plus optional `references/` and helper scripts. Skills describe *actions* ("invoke a skill", "dispatch a subagent", "create a todo"), never a specific tool name, so the same skill body works unmodified on Claude Code, Codex, Gemini CLI, Pi, and the rest.
+2. **Tool mapping (per-harness)** — translates the action vocabulary into a harness's real tool names, in `skills/using-superpowers/references/<harness>-tools.md` and/or the harness's bootstrap injector.
+3. **Bootstrap (per-harness)** — at session start, the full `skills/using-superpowers/SKILL.md` is injected into the model's context (wrapped in `<EXTREMELY_IMPORTANT>` tags) with the tool mapping appended. This is what teaches the model skills exist and must be checked before acting. **The bootstrap is the entire integration** — without it, skill files are inert. On Claude Code this is `hooks/session-start` wired via `hooks/hooks.json` (`SessionStart` on `startup|clear|compact`).
+
+Never edit skill bodies to fit one harness. See `docs/porting-to-a-new-harness.md` for the full model and the invariants a new harness integration must satisfy.
+
+### Per-harness plugin directories
+
+Each supported harness gets its own manifest/adapter directory at the repo root, all pointing at the same `skills/`:
+
+- `.claude-plugin/` — Claude Code plugin + marketplace manifests
+- `.codex-plugin/`, `.cursor-plugin/`, `.devin-plugin/`, `.hermes-plugin/`, `.kimi-plugin/` — manifests for those harnesses (Hermes also has a Python plugin shim, `__init__.py`)
+- `.opencode/plugins/superpowers.js` — OpenCode plugin (bootstrap injector + tool registration)
+- `.pi/extensions/superpowers.ts` — Pi extension (bootstrap injector; Pi has native skills so no `Skill` tool shim is needed)
+- `.agents/plugins/marketplace.json` — generic agents marketplace entry
+- `GEMINI.md` — Gemini CLI reads this directly; it just `@`-includes `skills/using-superpowers/SKILL.md` and its Gemini tool-mapping reference
+- `AGENTS.md` — symlink to this file, for harnesses that read the `AGENTS.md` convention instead of `CLAUDE.md`
+
+Version numbers for all of these (plus `gemini-extension.json` and `package.json`) are declared centrally in `.version-bump.json` and kept in sync by `scripts/bump-version.sh`.
+
+## Directory Structure
+
+- `skills/` — the skills library itself (see Architecture above); this is what gets shipped
+- `hooks/` — Claude Code / Cursor session-start hook that injects the bootstrap (`hooks/hooks.json`, `hooks/hooks-cursor.json`, `hooks/session-start`, `hooks/run-hook.cmd` for Windows)
+- `tests/` — non-LLM integration tests for the plugin's actual code, one subdirectory per harness or component (see Development Commands)
+- `evals/` — not checked into this repo; clone [superpowers-evals](https://github.com/prime-radiant-inc/superpowers-evals/) here to get the `drill` harness that judges LLM skill-following behavior (see `evals/README.md` after cloning)
+- `docs/` — design docs, per-harness porting notes (`docs/porting-to-a-new-harness.md`), `docs/testing.md`, and `docs/superpowers/plans/` + `docs/superpowers/specs/` (this project's own dated design/plan docs, produced by its own `brainstorming`/`writing-plans` skills)
+- `scripts/` — `bump-version.sh` (multi-file version sync), `lint-shell.sh` (ShellCheck/shfmt), `sync-to-codex-plugin.sh` / `package-codex-plugin.sh` (Codex marketplace/portal packaging)
+- `.pre-commit-config.yaml` — lints only `evals/*.py` (ruff check, ruff format --check, ty check); nothing repo-wide runs through pre-commit today
+
+## Development Commands
+
+There is no single root test command — this is a multi-harness plugin, and each harness's integration is tested independently under `tests/<harness>/`.
+
+```bash
+# Claude Code skill-behavior tests (fast, ~2 min; requires `claude` CLI on PATH)
+tests/claude-code/run-skill-tests.sh
+tests/claude-code/run-skill-tests.sh --integration   # slow, 10-30 min
+tests/claude-code/run-skill-tests.sh --test test-subagent-driven-development.sh
+tests/claude-code/run-skill-tests.sh --verbose
+
+# Other per-harness / component suites (each is self-contained bash, or npm for JS)
+tests/opencode/run-tests.sh
+tests/kimi/run-tests.sh
+tests/antigravity/run-tests.sh
+tests/codex-plugin-sync/test-sync-to-codex-plugin.sh
+(cd tests/brainstorm-server && npm test)
+
+# Shell script lint (ShellCheck + syntax check; --format runs shfmt first)
+scripts/lint-shell.sh            # changed files only
+scripts/lint-shell.sh --all      # full tracked baseline
+
+# Version sync across every per-harness manifest
+scripts/bump-version.sh --check   # report current versions / detect drift
+scripts/bump-version.sh --audit   # --check plus grep repo for stale version strings
+scripts/bump-version.sh <version> # bump every file declared in .version-bump.json
+
+# Skill-behavior evals (slow, real LLM sessions; not part of CI)
+cd evals && uv sync --extra dev
+uv run drill run triggering-test-driven-development -b claude
+```
+
+See `docs/testing.md` for the full breakdown of what each test directory covers, and `tests/claude-code/README.md` for how to add a new Claude Code skill test.
